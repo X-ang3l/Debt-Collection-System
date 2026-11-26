@@ -1,12 +1,49 @@
 ﻿import customtkinter as ctk
 import sqlite3
 import os
+import sys
+import tempfile
+from pathlib import Path
 from datetime import datetime, date, timedelta
 from tkinter import messagebox, Toplevel, filedialog
 from tkcalendar import DateEntry
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import cm
+
+
+def diretorio_programa() -> Path:
+    """Retorna a pasta do executável ou, durante desenvolvimento, do script."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def criar_backup_sqlite(conn: sqlite3.Connection, pasta_backup: Path, diario: bool = False) -> Path:
+    """Cria um snapshot consistente do banco e o publica somente após concluir."""
+    pasta_backup.mkdir(parents=True, exist_ok=True)
+    agora = datetime.now()
+    if diario:
+        destino = pasta_backup / f"clientes_diario_{date.today().isoformat()}.db"
+    else:
+        destino = pasta_backup / f"clientes_cliente_{agora.strftime('%Y%m%d_%H%M%S_%f')}.db"
+
+    descritor, arquivo_temporario = tempfile.mkstemp(
+        prefix=".clientes_backup_", suffix=".tmp", dir=str(pasta_backup)
+    )
+    os.close(descritor)
+    try:
+        conexao_backup = sqlite3.connect(arquivo_temporario)
+        try:
+            conn.backup(conexao_backup)
+        finally:
+            conexao_backup.close()
+        os.replace(arquivo_temporario, destino)
+    finally:
+        if os.path.exists(arquivo_temporario):
+            os.remove(arquivo_temporario)
+    return destino
+
 
 # Configurações Globais de Tema
 ctk.set_appearance_mode("dark")
@@ -153,6 +190,38 @@ class SistemaCobranca(ctk.CTk):
         self._setup_left_frame()
         self._setup_right_frame()
         self.atualizar_visualizacao()
+        self._verificar_backup_diario()
+
+    def _verificar_backup_diario(self):
+        """Garante um backup diário na inicialização e durante a execução."""
+        pasta_backup = diretorio_programa() / "backup"
+        backup_do_dia = pasta_backup / f"clientes_diario_{date.today().isoformat()}.db"
+        if not backup_do_dia.exists():
+            try:
+                criar_backup_sqlite(self.conn, pasta_backup, diario=True)
+            except Exception as e:
+                messagebox.showerror(
+                    "Erro no backup diário",
+                    f"Não foi possível criar o backup em:\n{pasta_backup}\n\n{e}",
+                )
+        self.after(60 * 60 * 1000, self._verificar_backup_diario)
+
+    def criar_backup_manual(self):
+        """Cria um backup do banco quando solicitado pelo usuário."""
+        pasta_backup = diretorio_programa() / "backup"
+        try:
+            caminho_backup = criar_backup_sqlite(self.conn, pasta_backup)
+        except Exception as e:
+            messagebox.showerror(
+                "Erro no backup",
+                f"Não foi possível criar o backup em:\n{pasta_backup}\n\n{e}",
+            )
+            return
+
+        messagebox.showinfo(
+            "Backup concluído",
+            f"Backup criado com sucesso em:\n{caminho_backup}",
+        )
 
     def _setup_left_frame(self):
         self.frame_esquerdo = ctk.CTkFrame(self, width=420, corner_radius=10, fg_color="#2b2b2b")
@@ -239,7 +308,7 @@ class SistemaCobranca(ctk.CTk):
 
         frame_acoes = ctk.CTkFrame(self.frame_direito, fg_color="#2b2b2b", corner_radius=8)
         frame_acoes.grid(row=1, column=0, sticky="ew", padx=15, pady=(0, 10))
-        frame_acoes.grid_columnconfigure((0, 1, 2, 3), weight=1)
+        frame_acoes.grid_columnconfigure((0, 1, 2, 3, 4), weight=1)
 
         self.btn_novo = ctk.CTkButton(frame_acoes, text="💳 Contas", command=self.gerenciar_contas, fg_color="#f39c12", height=35)
         self.btn_novo.grid(row=0, column=0, padx=10, pady=10, sticky="ew")
@@ -252,6 +321,9 @@ class SistemaCobranca(ctk.CTk):
 
         self.btn_quitados = ctk.CTkButton(frame_acoes, text="✅ Quitados", command=self.toggle_quitados, fg_color="#27ae60", height=35)
         self.btn_quitados.grid(row=0, column=3, padx=10, pady=10, sticky="ew")
+
+        self.btn_backup = ctk.CTkButton(frame_acoes, text="💾 Backup", command=self.criar_backup_manual, fg_color="#2980b9", height=35)
+        self.btn_backup.grid(row=0, column=4, padx=10, pady=10, sticky="ew")
 
         self.scroll_frame = ctk.CTkScrollableFrame(self.frame_direito, label_text="Lista de Clientes", fg_color="transparent")
         # ocupar todo o espaço disponível sem padding inferior
@@ -388,6 +460,7 @@ class SistemaCobranca(ctk.CTk):
         # Normalização de CPF/RG para evitar erro com None
         cpf_db = cpf if cpf else None
         rg_db = rg if rg else None
+        cliente_novo = self.editando_id is None
         try:
             data_vencimento = self.entry_data_vencimento.get_date().isoformat()
         except Exception:
@@ -444,6 +517,14 @@ class SistemaCobranca(ctk.CTk):
                 msg_sucesso = "Cliente cadastrado com sucesso!"
 
             self.conn.commit()
+            if cliente_novo:
+                try:
+                    criar_backup_sqlite(self.conn, diretorio_programa() / "backup")
+                except Exception as e:
+                    messagebox.showwarning(
+                        "Backup não realizado",
+                        f"O cliente foi cadastrado, mas não foi possível criar o backup:\n{e}",
+                    )
             self.limpar_formulario()
             self.atualizar_visualizacao()
             messagebox.showinfo("Sucesso", msg_sucesso)
