@@ -25,15 +25,166 @@ class BackupSemClientesError(Exception):
     """Indica que não há registros de clientes para incluir no backup."""
 
 
-def _validar_clientes_para_backup(conn: sqlite3.Connection) -> None:
+class BancoClientesInvalidoError(RuntimeError):
+    """Indica que um arquivo não contém um banco de clientes utilizável."""
+
+
+def _eh_backup_gerado(nome: str) -> bool:
+    padroes = (
+        r"lista_de_clientes_\d{2}-\d{2}-\d{4}_\d{2}-\d{2}(?:_\d+)?\.db",
+        r"clientes_cliente_\d{8}_\d{6}_\d{6}\.db",
+        r"clientes_diario_\d{4}-\d{2}-\d{2}\.db",
+    )
+    return any(re.fullmatch(padrao, nome) for padrao in padroes)
+
+
+def _eh_arquivo_backup(nome: str) -> bool:
+    return nome == "clientes.db" or _eh_backup_gerado(nome)
+
+
+def _validar_conexao_clientes(
+    conn: sqlite3.Connection, exigir_registros: bool = False
+) -> int:
     try:
+        resultado_integridade = conn.execute("PRAGMA quick_check").fetchone()
+        if not resultado_integridade or resultado_integridade[0] != "ok":
+            raise BancoClientesInvalidoError("A verificação de integridade do banco falhou.")
+
+        tabelas = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='clientes'"
+        ).fetchone()
+        if not tabelas:
+            raise BancoClientesInvalidoError("A tabela de clientes não existe no arquivo.")
+
         quantidade = conn.execute("SELECT COUNT(*) FROM clientes").fetchone()[0]
-    except sqlite3.OperationalError as e:
-        if "no such table" in str(e).lower():
-            raise BackupSemClientesError("A tabela de clientes ainda não existe.") from e
-        raise
-    if quantidade == 0:
-        raise BackupSemClientesError("Não há clientes cadastrados.")
+    except sqlite3.DatabaseError as e:
+        raise BancoClientesInvalidoError(f"Não foi possível ler o banco: {e}") from e
+
+    if exigir_registros and quantidade == 0:
+        raise BackupSemClientesError("Não há clientes cadastrados no arquivo.")
+    return quantidade
+
+
+def _validar_arquivo_clientes(caminho: Path, exigir_registros: bool = False) -> int:
+    if not caminho.is_file() or caminho.stat().st_size == 0:
+        raise BancoClientesInvalidoError("O arquivo está ausente ou vazio.")
+
+    try:
+        conn = sqlite3.connect(caminho.resolve().as_uri() + "?mode=ro", uri=True)
+    except sqlite3.DatabaseError as e:
+        raise BancoClientesInvalidoError(f"Não foi possível abrir o arquivo: {e}") from e
+    try:
+        return _validar_conexao_clientes(conn, exigir_registros)
+    finally:
+        conn.close()
+
+
+def _copiar_banco_sqlite(caminho_origem: Path, destino: Path, exigir_registros: bool) -> None:
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    descritor, arquivo_temporario = tempfile.mkstemp(
+        prefix=".clientes_restore_", suffix=".tmp", dir=str(destino.parent)
+    )
+    os.close(descritor)
+    try:
+        origem = sqlite3.connect(caminho_origem.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            copia = sqlite3.connect(arquivo_temporario)
+            try:
+                origem.backup(copia)
+                _validar_conexao_clientes(copia, exigir_registros)
+            finally:
+                copia.close()
+        finally:
+            origem.close()
+        os.replace(arquivo_temporario, destino)
+    finally:
+        if os.path.exists(arquivo_temporario):
+            os.remove(arquivo_temporario)
+
+
+def preparar_banco_clientes() -> tuple[Path, bool]:
+    """Usa um banco estável ao lado do programa e recupera um backup se necessário."""
+    banco_principal = diretorio_programa() / "clientes.db"
+    candidatos_existentes = [banco_principal]
+    banco_diretorio_atual = Path.cwd() / "clientes.db"
+    if banco_diretorio_atual.resolve() != banco_principal.resolve():
+        candidatos_existentes.append(banco_diretorio_atual)
+
+    erros = []
+    banco_principal_vazio = False
+    banco_diretorio_atual_vazio = None
+    for candidato in candidatos_existentes:
+        if not candidato.is_file():
+            continue
+        try:
+            quantidade = _validar_arquivo_clientes(candidato)
+            if quantidade == 0:
+                if candidato.resolve() == banco_principal.resolve():
+                    banco_principal_vazio = True
+                else:
+                    banco_diretorio_atual_vazio = candidato
+                continue
+            if candidato.resolve() != banco_principal.resolve():
+                _copiar_banco_sqlite(candidato, banco_principal, exigir_registros=False)
+            return banco_principal, False
+        except (BancoClientesInvalidoError, BackupSemClientesError, sqlite3.Error, OSError) as e:
+            erros.append(f"{candidato}: {e}")
+
+    diretorio_app = diretorio_programa()
+    diretorio_atual = Path.cwd()
+    pastas_backup = (
+        diretorio_app / "backup",
+        diretorio_app / "backups",
+        diretorio_app,
+        diretorio_atual / "backup",
+        diretorio_atual / "backups",
+        diretorio_atual,
+    )
+    pastas_verificadas = set()
+    backups = []
+    for pasta in pastas_backup:
+        caminho_pasta = pasta.resolve()
+        if caminho_pasta in pastas_verificadas:
+            continue
+        pastas_verificadas.add(caminho_pasta)
+        if pasta.is_dir():
+            pasta_de_backups = pasta.name.lower() in {"backup", "backups"}
+            backups.extend(
+                arquivo for arquivo in pasta.iterdir()
+                if arquivo.is_file()
+                and arquivo.resolve() != banco_principal.resolve()
+                and (
+                    (pasta_de_backups and arquivo.suffix.lower() == ".db")
+                    or _eh_arquivo_backup(arquivo.name)
+                )
+            )
+    backups.sort(key=lambda arquivo: arquivo.stat().st_mtime, reverse=True)
+    for arquivo_backup in backups:
+        try:
+            _copiar_banco_sqlite(arquivo_backup, banco_principal, exigir_registros=True)
+            return banco_principal, True
+        except BackupSemClientesError:
+            continue
+        except (BancoClientesInvalidoError, sqlite3.Error, OSError) as e:
+            erros.append(f"{arquivo_backup}: {e}")
+
+    if banco_principal_vazio:
+        return banco_principal, False
+    if banco_diretorio_atual_vazio is not None:
+        _copiar_banco_sqlite(
+            banco_diretorio_atual_vazio, banco_principal, exigir_registros=False
+        )
+        return banco_principal, False
+    if erros:
+        raise BancoClientesInvalidoError(
+            "Não foi possível abrir um banco de clientes válido nem restaurar um backup:\n"
+            + "\n".join(erros)
+        )
+    return banco_principal, False
+
+
+def _validar_clientes_para_backup(conn: sqlite3.Connection) -> None:
+    _validar_conexao_clientes(conn, exigir_registros=True)
 
 
 def criar_backup_sqlite(conn: sqlite3.Connection, pasta_backup: Path) -> Path:
@@ -58,16 +209,11 @@ def criar_backup_sqlite(conn: sqlite3.Connection, pasta_backup: Path) -> Path:
         destino = pasta_backup / f"{nome_base}.db"
         os.replace(arquivo_temporario, destino)
 
-        padroes_backup = (
-            r"lista_de_clientes_\d{2}-\d{2}-\d{4}_\d{2}-\d{2}(?:_\d+)?\.db",
-            r"clientes_cliente_\d{8}_\d{6}_\d{6}\.db",
-            r"clientes_diario_\d{4}-\d{2}-\d{2}\.db",
-        )
         for arquivo in pasta_backup.iterdir():
             if (
                 arquivo != destino
                 and arquivo.is_file()
-                and any(re.fullmatch(padrao, arquivo.name) for padrao in padroes_backup)
+                and _eh_backup_gerado(arquivo.name)
             ):
                 try:
                     arquivo.unlink()
@@ -258,9 +404,15 @@ class LoginWindow(ctk.CTk):
     def verificar_senha(self):
         senha = self.entry_senha.get()
         if senha == "leandro6694":
+            try:
+                database_path, banco_restaurado = preparar_banco_clientes()
+            except BancoClientesInvalidoError as e:
+                messagebox.showerror("Erro ao abrir clientes", str(e), parent=self)
+                return
+
             self.destroy()
             # Iniciar o sistema principal
-            app = SistemaCobranca()
+            app = SistemaCobranca(database_path, banco_restaurado)
             app.mainloop()
         else:
             messagebox.showerror("Erro", "Senha incorreta. Tente novamente.")
@@ -269,7 +421,7 @@ class LoginWindow(ctk.CTk):
 
 
 class SistemaCobranca(ctk.CTk):
-    def __init__(self):
+    def __init__(self, database_path: Path, banco_restaurado: bool):
         super().__init__()
 
         self.title("Sistema de Gestão de Cobranças v5.0 - Refatorizado")
@@ -277,7 +429,7 @@ class SistemaCobranca(ctk.CTk):
         self.minsize(1200, 800)
 
         # Banco de Dados
-        self.database_path = Path("clientes.db").resolve()
+        self.database_path = database_path
         self.conn = sqlite3.connect(str(self.database_path))
         self.cursor = self.conn.cursor()
         self.criar_tabelas()
@@ -294,6 +446,11 @@ class SistemaCobranca(ctk.CTk):
         self._setup_left_frame()
         self._setup_right_frame()
         self.atualizar_visualizacao()
+        if banco_restaurado:
+            messagebox.showinfo(
+                "Clientes restaurados",
+                f"Os dados foram recuperados do backup e salvos em:\n{self.database_path}",
+            )
         try:
             registrar_tarefa_backup(self.database_path)
         except Exception as e:
