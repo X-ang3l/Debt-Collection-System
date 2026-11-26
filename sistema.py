@@ -2,6 +2,7 @@
 import sqlite3
 import os
 import sys
+import subprocess
 import tempfile
 from pathlib import Path
 from datetime import datetime, date, timedelta
@@ -19,14 +20,27 @@ def diretorio_programa() -> Path:
     return Path(__file__).resolve().parent
 
 
-def criar_backup_sqlite(conn: sqlite3.Connection, pasta_backup: Path, diario: bool = False) -> Path:
-    """Cria um snapshot consistente do banco e o publica somente após concluir."""
+class BackupSemClientesError(Exception):
+    """Indica que não há registros de clientes para incluir no backup."""
+
+
+def _validar_clientes_para_backup(conn: sqlite3.Connection) -> None:
+    try:
+        quantidade = conn.execute("SELECT COUNT(*) FROM clientes").fetchone()[0]
+    except sqlite3.OperationalError as e:
+        if "no such table" in str(e).lower():
+            raise BackupSemClientesError("A tabela de clientes ainda não existe.") from e
+        raise
+    if quantidade == 0:
+        raise BackupSemClientesError("Não há clientes cadastrados.")
+
+
+def criar_backup_sqlite(conn: sqlite3.Connection, pasta_backup: Path) -> Path:
+    """Cria um snapshot consistente e não publica cópias sem clientes."""
     pasta_backup.mkdir(parents=True, exist_ok=True)
     agora = datetime.now()
-    if diario:
-        destino = pasta_backup / f"clientes_diario_{date.today().isoformat()}.db"
-    else:
-        destino = pasta_backup / f"clientes_cliente_{agora.strftime('%Y%m%d_%H%M%S_%f')}.db"
+    nome_base = f"lista_de_clientes_{agora.strftime('%d-%m-%Y_%H-%M')}"
+    _validar_clientes_para_backup(conn)
 
     descritor, arquivo_temporario = tempfile.mkstemp(
         prefix=".clientes_backup_", suffix=".tmp", dir=str(pasta_backup)
@@ -36,13 +50,86 @@ def criar_backup_sqlite(conn: sqlite3.Connection, pasta_backup: Path, diario: bo
         conexao_backup = sqlite3.connect(arquivo_temporario)
         try:
             conn.backup(conexao_backup)
+            _validar_clientes_para_backup(conexao_backup)
         finally:
             conexao_backup.close()
+
+        destino = pasta_backup / f"{nome_base}.db"
+        numero = 2
+        while destino.exists():
+            destino = pasta_backup / f"{nome_base}_{numero}.db"
+            numero += 1
         os.replace(arquivo_temporario, destino)
     finally:
         if os.path.exists(arquivo_temporario):
             os.remove(arquivo_temporario)
     return destino
+
+
+def executar_backup_agendado(caminho_banco: Path) -> int:
+    """Executa um backup sem interface e registra o resultado em backup.log."""
+    pasta_backup = diretorio_programa() / "backup"
+    caminho_log = pasta_backup / "backup.log"
+
+    def registrar(mensagem: str) -> None:
+        pasta_backup.mkdir(parents=True, exist_ok=True)
+        with caminho_log.open("a", encoding="utf-8") as arquivo:
+            arquivo.write(f"{datetime.now().isoformat(timespec='seconds')} - {mensagem}\n")
+
+    try:
+        if not caminho_banco.is_file() or caminho_banco.stat().st_size == 0:
+            registrar(f"Backup ignorado: banco inexistente ou vazio ({caminho_banco}).")
+            return 0
+
+        conexao = sqlite3.connect(caminho_banco.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            arquivo_backup = criar_backup_sqlite(conexao, pasta_backup)
+        finally:
+            conexao.close()
+    except BackupSemClientesError as e:
+        registrar(f"Backup ignorado: {e}")
+        return 0
+    except Exception as e:
+        registrar(f"ERRO ao criar backup: {e}")
+        return 1
+
+    registrar(f"Backup criado: {arquivo_backup}")
+    return 0
+
+
+def registrar_tarefa_backup(caminho_banco: Path) -> None:
+    """Registra no Agendador de Tarefas do Windows o backup diário às 23:59."""
+    if os.name != "nt":
+        raise RuntimeError("O agendamento automático está disponível apenas no Windows.")
+
+    argumentos = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        argumentos.append(str(Path(__file__).resolve()))
+    argumentos.extend(["--backup-agendado", str(caminho_banco)])
+
+    resultado = subprocess.run(
+        [
+            "schtasks.exe",
+            "/Create",
+            "/SC",
+            "DAILY",
+            "/ST",
+            "23:59",
+            "/TN",
+            "DebtCollectionSystem_BackupClientes",
+            "/TR",
+            subprocess.list2cmdline(argumentos),
+            "/F",
+            "/IT",
+        ],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=30,
+    )
+    if resultado.returncode != 0:
+        detalhe = (resultado.stderr or resultado.stdout).strip()
+        raise RuntimeError(detalhe or "O Windows não conseguiu registrar a tarefa de backup.")
 
 
 # Configurações Globais de Tema
@@ -174,7 +261,8 @@ class SistemaCobranca(ctk.CTk):
         self.minsize(1200, 800)
 
         # Banco de Dados
-        self.conn = sqlite3.connect("clientes.db")
+        self.database_path = Path("clientes.db").resolve()
+        self.conn = sqlite3.connect(str(self.database_path))
         self.cursor = self.conn.cursor()
         self.criar_tabelas()
 
@@ -190,27 +278,23 @@ class SistemaCobranca(ctk.CTk):
         self._setup_left_frame()
         self._setup_right_frame()
         self.atualizar_visualizacao()
-        self._verificar_backup_diario()
-
-    def _verificar_backup_diario(self):
-        """Garante um backup diário na inicialização e durante a execução."""
-        pasta_backup = diretorio_programa() / "backup"
-        backup_do_dia = pasta_backup / f"clientes_diario_{date.today().isoformat()}.db"
-        if not backup_do_dia.exists():
-            try:
-                criar_backup_sqlite(self.conn, pasta_backup, diario=True)
-            except Exception as e:
-                messagebox.showerror(
-                    "Erro no backup diário",
-                    f"Não foi possível criar o backup em:\n{pasta_backup}\n\n{e}",
-                )
-        self.after(60 * 60 * 1000, self._verificar_backup_diario)
+        try:
+            registrar_tarefa_backup(self.database_path)
+        except Exception as e:
+            messagebox.showwarning(
+                "Backup diário não agendado",
+                f"Não foi possível configurar o backup diário às 23:59.\n"
+                f"Verifique as permissões do Agendador de Tarefas do Windows.\n\n{e}",
+            )
 
     def criar_backup_manual(self):
         """Cria um backup do banco quando solicitado pelo usuário."""
         pasta_backup = diretorio_programa() / "backup"
         try:
             caminho_backup = criar_backup_sqlite(self.conn, pasta_backup)
+        except BackupSemClientesError as e:
+            messagebox.showwarning("Backup não realizado", str(e))
+            return
         except Exception as e:
             messagebox.showerror(
                 "Erro no backup",
@@ -1247,5 +1331,9 @@ class SistemaCobranca(ctk.CTk):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--backup-agendado":
+        if len(sys.argv) != 3:
+            raise SystemExit("Uso inválido do backup agendado.")
+        raise SystemExit(executar_backup_agendado(Path(sys.argv[2])))
     login = LoginWindow()
     login.mainloop()
