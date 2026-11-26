@@ -7,8 +7,14 @@ executar o backup às 23:59, mesmo com a janela do sistema fechada. O usuário
 precisa continuar conectado ao Windows e o computador ligado para a tarefa rodar.
 O primeiro backup agendado ocorre no próximo horário configurado.
 
-Os arquivos ficam na pasta `backup` ao lado do programa e seguem o formato
-`lista_de_clientes_DD-MM-AAAA_HH-MM.db` (com sufixo numérico se houver mais de
-um backup no mesmo minuto). Backups manuais e após novos cadastros usam o mesmo
-formato. Se não houver clientes cadastrados, nenhum arquivo de backup é criado;
-as execuções agendadas ficam registradas em `backup/backup.log`.
+O sistema mantém um único backup completo na pasta `backup`, ao lado do programa,
+com o formato `lista_de_clientes_DD-MM-AAAA_HH-MM.db`. Cada cópia contém o banco
+SQLite inteiro, incluindo todos os clientes, histórico e contas. Um novo backup
+só substitui o anterior depois de ser criado e validado; backups antigos
+reconhecidos pelo sistema são removidos nessa rotação. Se não houver clientes,
+nenhum backup novo é criado. As execuções agendadas ficam registradas em
+`backup/backup.log`.
+
+Para restaurar os dados, feche o sistema e substitua o arquivo `clientes.db`
+usado pelo programa por uma cópia do arquivo mais recente da pasta `backup`,
+mantendo o nome `clientes.db`.

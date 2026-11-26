@@ -4,6 +4,7 @@ import os
 import sys
 import subprocess
 import tempfile
+import re
 from pathlib import Path
 from datetime import datetime, date, timedelta
 from tkinter import messagebox, Toplevel, filedialog
@@ -36,7 +37,7 @@ def _validar_clientes_para_backup(conn: sqlite3.Connection) -> None:
 
 
 def criar_backup_sqlite(conn: sqlite3.Connection, pasta_backup: Path) -> Path:
-    """Cria um snapshot consistente e não publica cópias sem clientes."""
+    """Publica um único snapshot íntegro do banco, contendo todos os clientes."""
     pasta_backup.mkdir(parents=True, exist_ok=True)
     agora = datetime.now()
     nome_base = f"lista_de_clientes_{agora.strftime('%d-%m-%Y_%H-%M')}"
@@ -55,11 +56,26 @@ def criar_backup_sqlite(conn: sqlite3.Connection, pasta_backup: Path) -> Path:
             conexao_backup.close()
 
         destino = pasta_backup / f"{nome_base}.db"
-        numero = 2
-        while destino.exists():
-            destino = pasta_backup / f"{nome_base}_{numero}.db"
-            numero += 1
         os.replace(arquivo_temporario, destino)
+
+        padroes_backup = (
+            r"lista_de_clientes_\d{2}-\d{2}-\d{4}_\d{2}-\d{2}(?:_\d+)?\.db",
+            r"clientes_cliente_\d{8}_\d{6}_\d{6}\.db",
+            r"clientes_diario_\d{4}-\d{2}-\d{2}\.db",
+        )
+        for arquivo in pasta_backup.iterdir():
+            if (
+                arquivo != destino
+                and arquivo.is_file()
+                and any(re.fullmatch(padrao, arquivo.name) for padrao in padroes_backup)
+            ):
+                try:
+                    arquivo.unlink()
+                except OSError as e:
+                    raise RuntimeError(
+                        f"O novo backup foi salvo em {destino}, mas não foi possível "
+                        f"remover o backup antigo {arquivo}: {e}"
+                    ) from e
     finally:
         if os.path.exists(arquivo_temporario):
             os.remove(arquivo_temporario)
@@ -298,7 +314,7 @@ class SistemaCobranca(ctk.CTk):
         except Exception as e:
             messagebox.showerror(
                 "Erro no backup",
-                f"Não foi possível criar o backup em:\n{pasta_backup}\n\n{e}",
+                f"Não foi possível concluir o backup em:\n{pasta_backup}\n\n{e}",
             )
             return
 
@@ -607,7 +623,7 @@ class SistemaCobranca(ctk.CTk):
                 except Exception as e:
                     messagebox.showwarning(
                         "Backup não realizado",
-                        f"O cliente foi cadastrado, mas não foi possível criar o backup:\n{e}",
+                        f"O cliente foi cadastrado, mas o backup não pôde ser concluído:\n{e}",
                     )
             self.limpar_formulario()
             self.atualizar_visualizacao()
